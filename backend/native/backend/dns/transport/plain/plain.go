@@ -37,7 +37,6 @@ func New(servers []string, network string) *Transport {
 			normalized = append(normalized, n)
 		}
 	}
-	log.Debug("PlainDNS", "upstream order=%v", normalized)
 	return &Transport{
 		Servers: normalized,
 		Network: network,
@@ -98,7 +97,9 @@ func (t *Transport) Exchange(ctx context.Context, msg *dns.Msg) (*dns.Msg, error
 		m, err := t.exchangeOne(attemptCtx, msg, server)
 		cancel()
 		if err != nil {
-			log.Debug("PlainDNS", "server %s: %v", server, err)
+			if transport.QueryLogging(ctx) {
+				log.Debug("PlainDNS", "server %s: %v", server, err)
+			}
 			lastErr = err
 			continue
 		}
@@ -155,8 +156,12 @@ func (t *Transport) roundTrip(ctx context.Context, network string, msg *dns.Msg,
 			return nil, err
 		}
 		defer c.Close()
+		stop := context.AfterFunc(ctx, func() { _ = c.Close() })
+		defer stop()
 		if deadline, ok := ctx.Deadline(); ok {
-			_ = c.SetDeadline(deadline)
+			if err := c.SetDeadline(deadline); err != nil {
+				return nil, err
+			}
 		}
 		conn := &dns.Conn{Conn: c}
 		if isUDPNetwork(network) {
@@ -165,7 +170,11 @@ func (t *Transport) roundTrip(ctx context.Context, network string, msg *dns.Msg,
 		if err := conn.WriteMsg(msg); err != nil {
 			return nil, err
 		}
-		return conn.ReadMsg()
+		resp, err := conn.ReadMsg()
+		if resp != nil && !transport.MatchesResponse(msg, resp) {
+			return nil, fmt.Errorf("plain: upstream response does not match query")
+		}
+		return resp, err
 	}
 
 	dialer := t.Dialer

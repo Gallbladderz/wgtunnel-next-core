@@ -14,6 +14,7 @@ internal object DesktopVpnRuntime : VpnRuntime {
         config: Config,
         fakeDns: Boolean,
         extraRoutes: List<String>,
+        geoRouting: Boolean,
     ) {
         val interfaceName = WireGuardTunnelEngine.interfacePrefix() + "${tunnel.id}"
         val rc = DesktopVpnBackend.createInterface(interfaceName, config.asQuickString())
@@ -37,13 +38,13 @@ internal object DesktopVpnRuntime : VpnRuntime {
         }
     }
 
-    override fun detachVpnTunnelFd(): Int? = null
+    override suspend fun detachVpnTunnelFd(): Int? = null
 
-    override fun startHevSocks5Bridge(port: Int, password: String) {
+    override suspend fun startHevSocks5Bridge(port: Int, password: String) {
         // no-op
     }
 
-    override fun stopHevSocks5Bridge() {
+    override suspend fun stopHevSocks5Bridge() {
         // no-op
     }
 }

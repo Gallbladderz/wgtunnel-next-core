@@ -80,6 +80,10 @@ type androidResolver struct {
 	LookupFunc func(ctx context.Context, networkHandle int64, network, host string) ([]netip.Addr, error)
 }
 
+// A caller may cancel before a platform request has released its descriptor.
+// Keep a process-wide bound on those requests as well as live exchanges.
+var rawSlots = make(chan struct{}, 32)
+
 // NewResolver creates an Android resolver
 func NewResolver(lookup func(ctx context.Context, networkHandle int64, network, host string) ([]netip.Addr, error)) Resolver {
 	return &androidResolver{LookupFunc: lookup}
@@ -88,6 +92,11 @@ func NewResolver(lookup func(ctx context.Context, networkHandle int64, network, 
 func (r *androidResolver) RawExchange(ctx context.Context, networkHandle int64, request []byte) ([]byte, error) {
 	if len(request) == 0 {
 		return nil, fmt.Errorf("android resolver: empty request")
+	}
+	select {
+	case rawSlots <- struct{}{}:
+	case <-ctx.Done():
+		return nil, ctx.Err()
 	}
 
 	// Enforce a timeout
@@ -98,7 +107,8 @@ func (r *androidResolver) RawExchange(ctx context.Context, networkHandle int64, 
 	ch := make(chan result, 1)
 
 	go func() {
-		resp, err := r.rawExchange(networkHandle, request)
+		defer func() { <-rawSlots }()
+		resp, err := r.rawExchange(ctx, networkHandle, request)
 		ch <- result{resp, err}
 	}()
 
@@ -110,7 +120,10 @@ func (r *androidResolver) RawExchange(ctx context.Context, networkHandle int64, 
 	}
 }
 
-func (r *androidResolver) rawExchange(networkHandle int64, request []byte) ([]byte, error) {
+func (r *androidResolver) rawExchange(ctx context.Context, networkHandle int64, request []byte) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if networkHandle == 0 {
 		return nil, fmt.Errorf("android local: no underlay network handle")
 	}
@@ -131,12 +144,16 @@ func (r *androidResolver) rawExchange(networkHandle int64, request []byte) ([]by
 	deadline := time.Now().Add(5 * time.Second)
 	pfd := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN | unix.POLLERR}}
 	for {
+		if err := ctx.Err(); err != nil {
+			C.call_android_res_cancel(fd)
+			return nil, err
+		}
 		remaining := time.Until(deadline)
 		if remaining <= 0 {
 			C.call_android_res_cancel(fd)
 			return nil, context.DeadlineExceeded
 		}
-		nReady, err := unix.Poll(pfd, int(remaining.Milliseconds())+1)
+		nReady, err := unix.Poll(pfd, min(50, int(remaining.Milliseconds())+1))
 		if err == unix.EINTR {
 			continue
 		}
@@ -145,8 +162,7 @@ func (r *androidResolver) rawExchange(networkHandle int64, request []byte) ([]by
 			return nil, fmt.Errorf("android resolver: poll: %w", err)
 		}
 		if nReady == 0 {
-			C.call_android_res_cancel(fd)
-			return nil, context.DeadlineExceeded
+			continue
 		}
 		break
 	}

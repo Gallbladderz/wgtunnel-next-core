@@ -12,6 +12,8 @@
 static pthread_mutex_t g_protector_lock = PTHREAD_MUTEX_INITIALIZER;
 static jobject g_protector;
 static jmethodID g_bypass_mid;
+static jmethodID g_routed_mid;
+static jmethodID g_routed_underlay_mid;
 static jmethodID g_lookupOnUnderlayNetworkMethod;
 static jclass g_strictSplitClass;
 static jmethodID g_strictSplitAllow;
@@ -177,8 +179,8 @@ JniLookupOnUnderlayNetwork(struct go_string host, struct go_string networkFamily
     return out;
 }
 
-int
-bypass_socket(int fd)
+static int
+protect_socket(int fd, int routed)
 {
     int attached = 0;
     JNIEnv *env;
@@ -194,7 +196,7 @@ bypass_socket(int fd)
     // clears it meanwhile. The call itself runs outside the lock, as it can take a while.
     pthread_mutex_lock(&g_protector_lock);
     protector = g_protector != NULL ? (*env)->NewLocalRef(env, g_protector) : NULL;
-    mid = g_bypass_mid;
+    mid = routed == 2 ? g_routed_underlay_mid : (routed ? g_routed_mid : g_bypass_mid);
     pthread_mutex_unlock(&g_protector_lock);
     if (protector == NULL || mid == NULL) {
         if (protector != NULL) {
@@ -203,7 +205,8 @@ bypass_socket(int fd)
         android_release_env(attached);
         return 0;
     }
-    ok = (*env)->CallIntMethod(env, protector, mid, (jint)fd);
+    ok = routed == 2 ? (*env)->CallIntMethod(env, protector, mid) :
+                       (*env)->CallIntMethod(env, protector, mid, (jint)fd);
     if ((*env)->ExceptionCheck(env)) {
         (*env)->ExceptionClear(env);
         ok = 0;
@@ -213,12 +216,20 @@ bypass_socket(int fd)
     return ok ? 1 : 0;
 }
 
+int bypass_socket(int fd) { return protect_socket(fd, 0); }
+
+int protect_routed_socket(int fd) { return protect_socket(fd, 1); }
+
+int allow_routed_underlay(void) { return protect_socket(-1, 2); }
+
 JNIEXPORT void JNICALL
 Java_com_wgtunnel_backend_BypassSocket_setSocketProtector(
         JNIEnv *env, jclass c, jobject protector)
 {
     jobject next = NULL;
     jmethodID next_mid = NULL;
+    jmethodID next_routed_mid = NULL;
+    jmethodID next_underlay_mid = NULL;
     jobject previous;
     jclass cls;
     (void)c;
@@ -227,7 +238,16 @@ Java_com_wgtunnel_backend_BypassSocket_setSocketProtector(
     if (protector != NULL) {
         cls = (*env)->GetObjectClass(env, protector);
         next_mid = (*env)->GetMethodID(env, cls, "bypass", "(I)I");
+        if (next_mid != NULL) {
+            next_routed_mid = (*env)->GetMethodID(env, cls, "protectRouted", "(I)I");
+        }
+        if (next_routed_mid != NULL) {
+            next_underlay_mid = (*env)->GetMethodID(env, cls, "allowRoutedUnderlay", "()I");
+        }
         (*env)->DeleteLocalRef(env, cls);
+        if ((*env)->ExceptionCheck(env)) {
+            (*env)->ExceptionClear(env);
+        }
         if (next_mid == NULL) {
             if ((*env)->ExceptionCheck(env)) {
                 (*env)->ExceptionClear(env);
@@ -244,6 +264,8 @@ Java_com_wgtunnel_backend_BypassSocket_setSocketProtector(
     previous = g_protector;
     g_protector = next;
     g_bypass_mid = next_mid;
+    g_routed_mid = next_routed_mid;
+    g_routed_underlay_mid = next_underlay_mid;
     pthread_mutex_unlock(&g_protector_lock);
 
     // Only the thread that swapped it out owns the old ref, so it is deleted exactly once
@@ -254,11 +276,11 @@ Java_com_wgtunnel_backend_BypassSocket_setSocketProtector(
 
 JNIEXPORT void JNICALL
 Java_com_wgtunnel_backend_dns_UnderlayDnsBridge_setUnderlayNetworkHandleNative(
-        JNIEnv *env, jclass c, jlong handle)
+        JNIEnv *env, jclass c, jlong handle, jlong generation)
 {
     (void)env;
     (void)c;
-    setUnderlayNetworkHandle((int64_t)handle);
+    setUnderlayNetworkHandle((int64_t)handle, (uint64_t)generation);
 }
 
 int

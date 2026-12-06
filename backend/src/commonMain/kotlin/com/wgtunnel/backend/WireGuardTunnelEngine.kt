@@ -15,6 +15,9 @@ import com.wgtunnel.parser.ActiveConfig
 import com.wgtunnel.parser.Config
 import com.wgtunnel.parser.PeerSection
 import java.util.UUID
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 
 internal class WireGuardTunnelEngine(private val runtimeManager: RuntimeManager) : TunnelEngine {
@@ -32,6 +35,7 @@ internal class WireGuardTunnelEngine(private val runtimeManager: RuntimeManager)
         destroyRuntimeOnFailure: Boolean,
         outerConfig: Config?,
         strictSplitTunnel: Boolean,
+        ensureStartActive: () -> Unit,
     ): EngineStartResult {
         val ifName = interfacePrefix() + tunnelId
 
@@ -109,17 +113,22 @@ internal class WireGuardTunnelEngine(private val runtimeManager: RuntimeManager)
                     outerQuick,
                 )
             }
-            is BackendMode.Vpn ->
-                startVpnTunnel(
-                    tunnelId,
-                    handle,
-                    ifName,
-                    mode.config,
-                    dnsJson,
-                    destroyRuntimeOnFailure,
-                    outerQuick,
-                    strictSplitTunnel,
-                )
+            is BackendMode.Vpn -> {
+                if (mode.usesRoutedIngress) {
+                    startRoutedVpn(handle, ifName, mode, runtimeDnsConfig, dnsJson, ensureStartActive)
+                } else {
+                    startVpnTunnel(
+                        tunnelId,
+                        handle,
+                        ifName,
+                        mode.config,
+                        dnsJson,
+                        destroyRuntimeOnFailure,
+                        outerQuick,
+                        strictSplitTunnel,
+                    )
+                }
+            }
         }
 
         return EngineStartResult(
@@ -135,7 +144,12 @@ internal class WireGuardTunnelEngine(private val runtimeManager: RuntimeManager)
         when (mode) {
             is BackendMode.Proxy ->
                 ProxyBackend.updateProxyTunnelPeers(handle, config.asQuickString())
-            is BackendMode.Vpn -> VpnBackend.updateTunnelPeers(handle, config.asQuickString())
+            is BackendMode.Vpn ->
+                if (!mode.usesRoutedIngress) {
+                    VpnBackend.updateTunnelPeers(handle, config.asQuickString())
+                } else {
+                    ProxyBackend.updateProxyTunnelPeers(handle, config.asQuickString())
+                }
         }
     }
 
@@ -143,7 +157,9 @@ internal class WireGuardTunnelEngine(private val runtimeManager: RuntimeManager)
         val raw =
             when (mode) {
                 is BackendMode.Proxy -> ProxyBackend.getProxyConfig(handle)
-                is BackendMode.Vpn -> VpnBackend.getConfig(handle)
+                is BackendMode.Vpn ->
+                    if (!mode.usesRoutedIngress) VpnBackend.getConfig(handle)
+                    else ProxyBackend.getProxyConfig(handle)
             }
         return raw?.let { ActiveConfig.parseFromIpc(it) }
     }
@@ -151,11 +167,73 @@ internal class WireGuardTunnelEngine(private val runtimeManager: RuntimeManager)
     override suspend fun stop(handle: Int, mode: BackendMode) {
         when (mode) {
             is BackendMode.Proxy.Standard -> ProxyBackend.turnProxyTunnelOff(handle)
-            is BackendMode.Vpn -> VpnBackend.turnOff(handle)
+            is BackendMode.Vpn -> {
+                if (!mode.usesRoutedIngress) {
+                    VpnBackend.turnOff(handle)
+                } else {
+                    withContext(NonCancellable + Dispatchers.IO) {
+                        runtimeManager.stopRoutedHev()
+                        ProxyBackend.turnProxyTunnelOff(handle)
+                    }
+                }
+            }
             is BackendMode.Proxy.KillSwitchPrimary -> {
                 ProxyBackend.turnProxyTunnelOff(handle)
                 runtimeManager.getOrCreateVpnRuntime().stopHevSocks5Bridge()
             }
+        }
+    }
+
+    private suspend fun startRoutedVpn(
+        handle: Int,
+        ifName: String,
+        mode: BackendMode.Vpn,
+        dns: TunnelDnsConfig?,
+        dnsJson: String?,
+        ensureStartActive: () -> Unit,
+    ) {
+        val runtime = runtimeManager.getOrCreateVpnRuntime()
+        runtime.requireRoutedVpn()
+        val geo = mode.geoRoutingConfig
+        val effectiveDns =
+            if (geo != null && dns == null) {
+                val servers = mode.config.parseDnsServersOnly().map { DnsHostUtils.ensurePort53(it) }
+                if (servers.isEmpty()) {
+                    throw BackendException.ConfigMissingDNS("Geo Routing needs a tunnel DNS upstream")
+                }
+                TunnelDnsConfig(defaultTransport = "plain", upstream = servers)
+            } else dns
+        val rules = mode.routingPocRules?.let {
+            if (dns == null) it else "VPN=${dns.fakeDns}/32,VPN=${dns.fakeDnsV6}/128,$it"
+        }
+        val password = if (geo == null) UUID.randomUUID().toString() else null
+        ensureStartActive()
+        val port = ProxyBackend.startProxy(
+            handle, ifName, configForProxyEngine(mode.config, effectiveDns).asQuickString(),
+            runtimeManager.uapiPath, 1, effectiveDns?.let { json.encodeToString(it) } ?: dnsJson,
+            null, rules, password, geo?.encodeToByteArray(),
+        )
+        if (port < 0 || (geo == null && port == 0)) {
+            throw BackendException.InternalError("Routed SOCKS bridge start failed")
+        }
+
+        try {
+            ensureStartActive()
+            if (geo != null) {
+                runtime.startGeoRouting(handle, mode.config, mode.geoRoutingLease, ensureStartActive)
+            } else {
+                runtime.startRoutedHev(port, checkNotNull(password), mode.config.`interface`.mtu, udpSourceLease = false)
+                ensureStartActive()
+            }
+        } catch (t: Throwable) {
+            withContext(NonCancellable + Dispatchers.IO) {
+                try {
+                    runtime.stopRoutedHev()
+                } finally {
+                    ProxyBackend.turnProxyTunnelOff(handle)
+                }
+            }
+            throw t
         }
     }
 

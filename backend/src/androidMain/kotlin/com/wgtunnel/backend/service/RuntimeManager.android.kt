@@ -6,9 +6,16 @@ import com.wgtunnel.backend.AndroidApplicationProvider
 import com.wgtunnel.backend.ApplicationProvider
 import com.wgtunnel.backend.BypassSocket
 import com.wgtunnel.backend.exception.BackendException
+import com.wgtunnel.backend.model.GeoRoutingLease
 import com.wgtunnel.backend.model.KillSwitchConfig
 import kotlin.time.Duration.Companion.milliseconds
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -30,6 +37,8 @@ actual class RuntimeManager actual constructor(applicationProvider: ApplicationP
     actual val vpnUsesOsTunFd: Boolean
         get() = true
 
+    private val vpnRetirementScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    @Volatile private var vpnRetirement: Deferred<Unit>? = null
     private val _vpnService = MutableStateFlow<VpnService?>(null)
     internal val vpnServiceFlow: StateFlow<VpnService?> = _vpnService.asStateFlow()
 
@@ -40,6 +49,7 @@ actual class RuntimeManager actual constructor(applicationProvider: ApplicationP
     internal val companionServiceFlow: StateFlow<VpnCompanionService?> =
         _companionService.asStateFlow()
 
+    @Synchronized
     internal fun set(service: VpnService) {
         _vpnService.value = service
         BypassSocket.setSocketProtector(service)
@@ -53,9 +63,32 @@ actual class RuntimeManager actual constructor(applicationProvider: ApplicationP
         _companionService.value = service
     }
 
-    fun clearVpnService() {
-        BypassSocket.setSocketProtector(null)
-        _vpnService.value = null
+    @Synchronized
+    internal fun clearVpnProtector(service: VpnService) {
+        if (_vpnService.value === service) BypassSocket.setSocketProtector(null)
+    }
+
+    @Synchronized
+    internal fun retireVpnService(service: VpnService, teardown: suspend () -> Unit) {
+        clearVpnProtector(service)
+        val previous = vpnRetirement
+        val retirement = vpnRetirementScope.async(start = CoroutineStart.LAZY) {
+            previous?.await()
+            try {
+                teardown()
+            } catch (failure: Exception) {
+                log.e(failure) { "VPN service teardown failed" }
+                throw failure
+            }
+            clearVpnService(service)
+        }
+        vpnRetirement = retirement
+        retirement.start()
+    }
+
+    @Synchronized
+    private fun clearVpnService(service: VpnService) {
+        if (_vpnService.value === service) _vpnService.value = null
     }
 
     fun clearTunnelService() {
@@ -70,10 +103,21 @@ actual class RuntimeManager actual constructor(applicationProvider: ApplicationP
         // companion is required for foreground notification
         getCompanionService()
         val vpnService = getVpnService()
-        // re-apply protector in case of restart
-        BypassSocket.setSocketProtector(vpnService)
+        synchronized(this) {
+            check(_vpnService.value === vpnService && !vpnService.isClosing) { "VPN service changed during startup" }
+            BypassSocket.setSocketProtector(vpnService)
+        }
         delay(JNI_PROP_DELAY_MILLIS.milliseconds)
         return vpnService
+    }
+
+    internal actual suspend fun applyGeoRoutingProfile(handle: Int, profile: String, lease: GeoRoutingLease?) {
+        val service = checkNotNull(_vpnService.value) { "Geo Routing VPN service is unavailable" }
+        service.applyGeoRoutingProfile(handle, profile, lease)
+    }
+
+    internal actual suspend fun stopRoutedHev() {
+        _vpnService.value?.stopRoutedHev()
     }
 
     actual suspend fun getOrCreateTunnelRuntime(): TunnelRuntime {
@@ -84,13 +128,10 @@ actual class RuntimeManager actual constructor(applicationProvider: ApplicationP
         val service = _vpnService.value ?: return
         // don't shut down the vpn if we have kill switch active
         if (service.isKillSwitchActive) return
-        try {
-            service.shutdown()
-            withTimeoutOrNull(SERVICE_SHUTDOWN_TIMEOUT_MILLIS.milliseconds) {
-                vpnServiceFlow.first { it == null }
-            }
-        } finally {
-            clearVpnService()
+        service.shutdown()
+        // The Android callback publishes retirement only after HEV and the service FDs are closed.
+        withTimeout(SERVICE_SHUTDOWN_TIMEOUT_MILLIS.milliseconds) {
+            vpnServiceFlow.first { it !== service }
         }
     }
 
@@ -127,12 +168,17 @@ actual class RuntimeManager actual constructor(applicationProvider: ApplicationP
         if (android.net.VpnService.prepare(context) != null) {
             throw BackendException.Unauthorized("Permission unavailable to use VpnService")
         }
+        vpnRetirement?.await()
         if (_vpnService.value == null) {
             VpnService.start(context, VpnService::class.java)
         }
-        return withTimeoutOrThrow(SERVICE_START_TIMEOUT_MILLIS) {
-            vpnServiceFlow.filterNotNull().first()
+        val service = withTimeoutOrThrow(SERVICE_START_TIMEOUT_MILLIS) {
+            vpnServiceFlow.filterNotNull().first { !it.isClosing }
         }
+        // onCreate may publish a successor while the old service still owns native resources.
+        vpnRetirement?.await()
+        check(!service.isClosing && _vpnService.value === service) { "VPN service changed during startup" }
+        return service
     }
 
     internal suspend fun getCompanionService(): VpnCompanionService {

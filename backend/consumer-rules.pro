@@ -28,7 +28,12 @@
 }
 -keep interface com.wgtunnel.backend.SocketProtector {
     int bypass(int);
+    int protectRouted(int);
+    int allowRoutedUnderlay();
 }
 -keep class * implements com.wgtunnel.backend.SocketProtector {
     int bypass(int);
+    int protectRouted(int);
+    int allowRoutedUnderlay();
 }
+-keep class com.wgtunnel.backend.GeoDatNative { *; }

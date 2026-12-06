@@ -17,7 +17,7 @@ struct go_string {
 struct go_string jstring_to_go(JNIEnv *env, jstring s, const char **pinned);
 void release_jstring(JNIEnv *env, jstring s, const char *pinned);
 
-extern void setUnderlayNetworkHandle(int64_t handle);
+extern void setUnderlayNetworkHandle(int64_t handle, uint64_t generation);
 extern void setVpnNetworkHandle(int64_t handle);
 
 char *JniLookupOnUnderlayNetwork(struct go_string host,

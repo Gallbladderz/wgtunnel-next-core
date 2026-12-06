@@ -12,21 +12,28 @@ import kotlin.concurrent.atomics.ExperimentalAtomicApi
 internal object UnderlayDnsBridge {
     private val log = Logger.withTag("UnderlayDnsBridge")
     private val underlayNetworkHandle = AtomicLong(0L)
+    private val underlayGeneration = AtomicLong(0L)
     private val vpnNetworkHandle = AtomicLong(0L)
 
     @OptIn(ExperimentalAtomicApi::class)
     private val underlayNetwork = AtomicReference<Network?>(null)
 
-    @JvmStatic private external fun setUnderlayNetworkHandleNative(handle: Long)
+    @JvmStatic private external fun setUnderlayNetworkHandleNative(handle: Long, generation: Long)
 
     @JvmStatic private external fun setVpnNetworkHandleNative(handle: Long)
 
+    fun currentUnderlayNetwork(): Network? = underlayNetwork.load()
+
+    @Synchronized
+    fun underlaySnapshot(): Pair<Network?, Long> = underlayNetwork.load() to underlayGeneration.load()
+
+    @Synchronized
     fun setUnderlayNetwork(network: Network?) {
         underlayNetwork.store(network)
         val handle = network?.networkHandle ?: 0L
         val previous = underlayNetworkHandle.exchange(handle)
         if (previous != handle) {
-            setUnderlayNetworkHandleNative(handle)
+            setUnderlayNetworkHandleNative(handle, underlayGeneration.addAndFetch(1L))
             log.d { "Underlay network handle $previous to $handle" }
         }
     }

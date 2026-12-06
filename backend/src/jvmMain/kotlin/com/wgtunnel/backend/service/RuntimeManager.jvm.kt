@@ -5,6 +5,7 @@ import com.wgtunnel.backend.DesktopApplicationProvider
 import com.wgtunnel.backend.DesktopVpnBackend
 import com.wgtunnel.backend.WireGuardTunnelEngine
 import com.wgtunnel.backend.exception.BackendException
+import com.wgtunnel.backend.model.GeoRoutingLease
 import com.wgtunnel.backend.model.KillSwitchConfig
 
 actual class RuntimeManager actual constructor(applicationProvider: ApplicationProvider) {
@@ -20,6 +21,12 @@ actual class RuntimeManager actual constructor(applicationProvider: ApplicationP
     actual suspend fun getOrCreateVpnRuntime(): VpnRuntime {
         return DesktopVpnRuntime
     }
+
+    internal actual suspend fun applyGeoRoutingProfile(handle: Int, profile: String, lease: GeoRoutingLease?) {
+        error("Geo Routing is supported on Android only")
+    }
+
+    internal actual suspend fun stopRoutedHev() = Unit
 
     actual suspend fun getOrCreateTunnelRuntime(): TunnelRuntime {
         return NoOpTunnelRuntime

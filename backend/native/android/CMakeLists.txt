@@ -6,9 +6,6 @@ add_link_options(LINKER:--build-id=none)
 add_compile_options(-Wall -Werror)
 
 
-set(JNI_LIBS_DIR
-		"${CMAKE_CURRENT_SOURCE_DIR}/../../../backend-android-jni/src/main/jniLibs/${ANDROID_ABI}")
-
 # AmneziaWG tools (userspace wg / wg-quick)
 set(AMNEZIA_TOOLS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../amneziawg-tools")
 
@@ -18,13 +15,6 @@ target_compile_options(libam-quick.so PUBLIC
 		-DAWG_PACKAGE_NAME=\"${ANDROID_PACKAGE_NAME}\"
 )
 target_link_libraries(libam-quick.so -ldl)
-add_custom_command(TARGET libam-quick.so POST_BUILD
-		COMMAND ${CMAKE_COMMAND} -E make_directory "${JNI_LIBS_DIR}"
-		COMMAND ${CMAKE_COMMAND} -E copy
-		"$<TARGET_FILE:libam-quick.so>"
-		"${JNI_LIBS_DIR}/libam-quick.so"
-		COMMENT "Install libam-quick.so → jniLibs/${ANDROID_ABI}"
-)
 
 file(GLOB AM_SOURCES ${AMNEZIA_TOOLS_DIR}/src/*.c)
 add_executable(libam.so ${AM_SOURCES})
@@ -35,13 +25,6 @@ target_include_directories(libam.so PUBLIC
 target_compile_options(libam.so PUBLIC
 		-std=gnu11
 		-DRUNSTATEDIR=\"/data/data/${ANDROID_PACKAGE_NAME}/cache\"
-)
-add_custom_command(TARGET libam.so POST_BUILD
-		COMMAND ${CMAKE_COMMAND} -E make_directory "${JNI_LIBS_DIR}"
-		COMMAND ${CMAKE_COMMAND} -E copy
-		"$<TARGET_FILE:libam.so>"
-		"${JNI_LIBS_DIR}/libam.so"
-		COMMENT "Install libam.so to jniLibs/${ANDROID_ABI}"
 )
 
 # Go userspace and JNI and libam-go.so
@@ -81,10 +64,8 @@ add_custom_command(
 		TARGET=${CMAKE_C_COMPILER_TARGET}
 		DESTDIR=${CMAKE_LIBRARY_OUTPUT_DIRECTORY}
 		BUILDDIR=${CMAKE_LIBRARY_OUTPUT_DIRECTORY}/../generated-src
-		COMMAND ${CMAKE_COMMAND} -E make_directory "${JNI_LIBS_DIR}"
-		COMMAND ${CMAKE_COMMAND} -E copy "${AMGO_OUT}" "${JNI_LIBS_DIR}/libam-go.so"
 		WORKING_DIRECTORY "${GO_DIR}"
-		COMMENT "Building + installing libam-go.so for ${ANDROID_ABI}"
+		COMMENT "Building libam-go.so for ${ANDROID_ABI}"
 		VERBATIM
 		DEPENDS
 		${GO_DIR}/Makefile

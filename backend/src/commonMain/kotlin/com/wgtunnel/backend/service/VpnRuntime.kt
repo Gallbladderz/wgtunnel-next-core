@@ -1,6 +1,7 @@
 package com.wgtunnel.backend.service
 
 import com.wgtunnel.backend.Tunnel
+import com.wgtunnel.backend.model.GeoRoutingLease
 import com.wgtunnel.parser.Config
 
 interface VpnRuntime {
@@ -13,13 +14,32 @@ interface VpnRuntime {
         config: Config,
         fakeDns: Boolean,
         extraRoutes: List<String> = emptyList(),
+        geoRouting: Boolean = false,
     )
 
-    fun detachVpnTunnelFd(): Int?
+    fun requireRoutedVpn() {
+        error("Routed VPN is supported on Android only")
+    }
 
-    fun startHevSocks5Bridge(port: Int, password: String)
+    suspend fun startRoutedHev(port: Int, password: String, mtu: Int?, udpSourceLease: Boolean) =
+        requireRoutedVpn()
 
-    fun stopHevSocks5Bridge()
+    suspend fun startGeoRouting(
+        handle: Int,
+        config: Config,
+        lease: GeoRoutingLease?,
+        ensureStartActive: () -> Unit,
+    ): Unit = requireRoutedVpn()
+
+    fun isCapturingGeoFailure(): Boolean = false
+
+    suspend fun stopRoutedHev() = Unit
+
+    suspend fun detachVpnTunnelFd(): Int?
+
+    suspend fun startHevSocks5Bridge(port: Int, password: String)
+
+    suspend fun stopHevSocks5Bridge()
 
     // Windows only
     // Applies config's peers to the running tunnel, reopens its sockets and starts new

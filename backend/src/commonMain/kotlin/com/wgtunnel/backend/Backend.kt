@@ -21,6 +21,12 @@ interface Backend {
         outerConfig: Config? = null,
     ): Result<Unit>
 
+    suspend fun applyGeoRoutingProfile(
+        tunnel: Tunnel,
+        mode: BackendMode.Vpn,
+        tunnelDnsConfig: TunnelDnsConfig?,
+    ): Result<Boolean> = Result.success(false)
+
     suspend fun stop(id: Int): Result<Unit>
 
     suspend fun setKillSwitch(config: KillSwitchConfig): Result<Unit>

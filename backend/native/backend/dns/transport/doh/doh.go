@@ -16,10 +16,11 @@ import (
 )
 
 type Transport struct {
-	URLs        []string // full URLs, should be pre-resolved
-	ServerName  string   // SNI + Host header
-	Timeout     time.Duration
-	DialContext func(ctx context.Context, network, addr string) (net.Conn, error)
+	URLs            []string // full URLs, should be pre-resolved
+	ServerName      string   // SNI + Host header
+	Timeout         time.Duration
+	DialContext     func(ctx context.Context, network, addr string) (net.Conn, error)
+	RejectRedirects bool
 
 	mu     sync.Mutex
 	client *http.Client
@@ -58,6 +59,9 @@ func (t *Transport) httpClient() *http.Client {
 	t.client = &http.Client{
 		Timeout:   t.Timeout,
 		Transport: tr,
+	}
+	if t.RejectRedirects {
+		t.client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	}
 	return t.client
 }

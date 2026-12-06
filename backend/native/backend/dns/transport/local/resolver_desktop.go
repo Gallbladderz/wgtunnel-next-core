@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/miekg/dns"
+	"github.com/wgtunnel/backend/dns/transport"
 	"github.com/wgtunnel/backend/log"
 )
 
@@ -50,7 +51,10 @@ func (r *desktopResolver) RawExchange(ctx context.Context, _ int64, request []by
 	if len(msg.Question) > 0 {
 		qname = log.RedactName(msg.Question[0].Name)
 	}
-	log.Debug("LocalDNS", "query %s via underlay servers=%v ifIndex=%d", qname, servers, r.underlay.IfIndex())
+	logQueries := transport.QueryLogging(ctx)
+	if logQueries {
+		log.Debug("LocalDNS", "query %s via underlay servers=%v ifIndex=%d", qname, servers, r.underlay.IfIndex())
+	}
 
 	client := &dns.Client{
 		Net:     "udp",
@@ -63,7 +67,9 @@ func (r *desktopResolver) RawExchange(ctx context.Context, _ int64, request []by
 	for _, server := range servers {
 		resp, _, err := client.ExchangeContext(ctx, msg, server)
 		if err != nil {
-			log.Debug("LocalDNS", "query %s server=%s: %v", qname, server, err)
+			if logQueries {
+				log.Debug("LocalDNS", "query %s server=%s: %v", qname, server, err)
+			}
 			lastErr = err
 			continue
 		}
@@ -71,7 +77,9 @@ func (r *desktopResolver) RawExchange(ctx context.Context, _ int64, request []by
 			lastErr = fmt.Errorf("nil response from %s", server)
 			continue
 		}
-		log.Debug("LocalDNS", "query %s server=%s answers=%d", qname, server, len(resp.Answer))
+		if logQueries {
+			log.Debug("LocalDNS", "query %s server=%s answers=%d", qname, server, len(resp.Answer))
+		}
 		return resp.Pack()
 	}
 	if lastErr == nil {

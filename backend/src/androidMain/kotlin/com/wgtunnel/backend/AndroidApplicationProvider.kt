@@ -24,6 +24,8 @@ interface AndroidApplicationProvider : ApplicationProvider {
     /** Comparison key for when the persistent FGS notification should be rebuilt. */
     fun persistentNotificationKey(status: BackendStatus): Any = status.toNotificationComparisonKey()
 
+    fun onFakeIPWarning(ipv4: FakeIPWarning?, ipv6: FakeIPWarning?) {}
+
     /**
      * Signals that should rebuild the persistent notification while the companion/tunnel service is
      * alive.
@@ -31,3 +33,5 @@ interface AndroidApplicationProvider : ApplicationProvider {
     val persistentNotificationSignals: Flow<Unit>
         get() = emptyFlow()
 }
+
+enum class FakeIPWarning { LowSpace, Exhausted, CatalogFull }

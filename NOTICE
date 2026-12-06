@@ -1,8 +1,8 @@
 WG Tunnel Backend
 Copyright (c) 2026 Zane Schepke
 
-This product is primarily licensed under the MIT License.
-See the LICENSE file in the project root.
+The WG Tunnel Next core derivative is distributed under GPL-3.0-only.
+See LICENSE and LICENSES/WG-Tunnel-Core-MIT.txt for the original MIT notice.
 
 ---------------------------------------------------------------------------
 Third-party and derived components
@@ -36,3 +36,8 @@ hev-socks5-tunnel
   Copyright (c) hev and contributors
   Licensed under the MIT License
   https://github.com/heiher/hev-socks5-tunnel
+
+AmneziaWG-tools (backend/native/amneziawg-tools)
+  Contains WireGuard-tools-derived code. Retains the pinned COPYING and
+  individual source notices, including the LGPL-2.1-or-later netlink code.
+  Android packages the am and am-quick programs as separate PIE executables.

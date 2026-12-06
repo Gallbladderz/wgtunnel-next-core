@@ -12,6 +12,7 @@ import com.wgtunnel.backend.exception.ShellException
 import com.wgtunnel.backend.features.ActiveConfigMonitor
 import com.wgtunnel.backend.features.TunnelRecovery
 import com.wgtunnel.backend.model.BackendMode
+import com.wgtunnel.backend.model.GeoRoutingLease
 import com.wgtunnel.backend.model.EngineStartResult
 import com.wgtunnel.backend.model.KillSwitchConfig
 import com.wgtunnel.backend.model.dns.BootstrapResolution
@@ -52,6 +53,8 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -177,6 +180,26 @@ class TunnelBackend(
                 MultihopMtu.balance(mode.config.resolved(), outerConfig?.resolved())
             mtuAdjustments.forEach { log.i { "Tunnel ${tunnel.id}: $it" } }
             val mode = mode.withConfig(balancedConfig)
+            if (mode is BackendMode.Vpn && mode.usesRoutedIngress) {
+                val iface = mode.config.`interface`
+                val routes = mode.config.peers.singleOrNull()?.allowedIPs
+                    ?.split(",").orEmpty().filter { it.isNotBlank() }
+                    .map { com.wgtunnel.backend.util.NetworkUtils.parseInetNetwork(it.trim()) }
+                require(outerConfig == null && !_status.value.killSwitch.enabled) {
+                    "Routed VPN requires a single hop outside app Lockdown"
+                }
+                require(!tunnel.strictSplitTunnel ||
+                    (iface.allIncludedApps.isEmpty() && iface.allExcludedApps.isEmpty())) {
+                    "Routed VPN cannot enforce Strict Split for app rules"
+                }
+                require(iface.hasIpv6Address &&
+                    iface.address.orEmpty().split(",").any { it.contains('.') } &&
+                    routes.any { it.isIpv4 && it.prefixLength == 0 } &&
+                    routes.any { !it.isIpv4 && it.prefixLength == 0 }) {
+                    "Routed VPN requires a single dual-stack full-tunnel peer"
+                }
+            }
+
 
             addOrReplaceActiveTunnel(
                 tunnel.id,
@@ -194,7 +217,8 @@ class TunnelBackend(
 
             if (scriptsEnabled) mode.config.`interface`.preUp?.let { runScripts(it, tunnel.id) }
 
-            val useFakeDns = tunnelDnsConfig != null || mode is BackendMode.Proxy.KillSwitchPrimary
+            val useFakeDns = tunnelDnsConfig != null || mode is BackendMode.Proxy.KillSwitchPrimary ||
+                (mode is BackendMode.Vpn && mode.geoRoutingConfig != null)
 
             setupServicesAndProtectorForMode(tunnel, mode, useFakeDns, outerConfig)
 
@@ -209,7 +233,11 @@ class TunnelBackend(
                 tunnelJobs[tunnel.id] = startTunnelJobs(tunnel, mode)
             }
         }
-            .onFailure { cleanup(tunnel.id) }
+            .onFailure { failure ->
+                withContext(NonCancellable) {
+                    handleStartupFailure(tunnel.id, failure)
+                }
+            }
     }
 
     private suspend fun startEngineAndRegister(
@@ -218,8 +246,9 @@ class TunnelBackend(
         tunnelDnsConfig: TunnelDnsConfig?,
         destroyRuntimeOnFailure: Boolean = true,
         outerConfig: Config? = null,
-    ): EngineStartResult =
-        withContext(NonCancellable) {
+    ): EngineStartResult {
+        val startingContext = currentCoroutineContext()
+        return withContext(NonCancellable) {
             val handle = allocateTunnelHandle()
             if (handle < 0) {
                 throw BackendException.InternalError("Failed to allocate tunnel handle")
@@ -253,6 +282,7 @@ class TunnelBackend(
                         destroyRuntimeOnFailure,
                         outerConfig,
                         strictSplitTunnel,
+                        ensureStartActive = { startingContext.ensureActive() },
                     )
                 nativeOwnedHandles.add(handle)
                 updateActiveTunnel(tunnelId) {
@@ -269,6 +299,8 @@ class TunnelBackend(
                 throw t
             }
         }
+
+    }
 
     // Release a handle that never transferred ownership to a running native tunnel.
     private fun abandonHandle(handle: Int) {
@@ -439,9 +471,14 @@ class TunnelBackend(
 
     /** Stop native tunnel and drop ownership; keep Kotlin maps until re-register. */
     private suspend fun stopNativeKeepMapped(handle: Int, mode: BackendMode) {
-        nativeOwnedHandles.remove(handle)
-        runCatching { engine.stop(handle, mode) }
-            .onFailure { log.w(it) { "stopNativeKeepMapped: engine.stop failed handle=$handle" } }
+        if (mode is BackendMode.Vpn && mode.usesRoutedIngress) {
+            engine.stop(handle, mode)
+            nativeOwnedHandles.remove(handle)
+        } else {
+            nativeOwnedHandles.remove(handle)
+            runCatching { engine.stop(handle, mode) }
+                .onFailure { log.w(it) { "stopNativeKeepMapped: engine.stop failed handle=$handle" } }
+        }
     }
 
     private suspend fun bounceActiveConfig(
@@ -555,6 +592,40 @@ class TunnelBackend(
         return true
     }
 
+    override suspend fun applyGeoRoutingProfile(
+        tunnel: Tunnel,
+        mode: BackendMode.Vpn,
+        tunnelDnsConfig: TunnelDnsConfig?,
+    ): Result<Boolean> = tunnelMutex.withLock {
+        runCatching {
+            val active = _status.value.activeTunnels[tunnel.id] ?: return@runCatching false
+            val old = active.mode as? BackendMode.Vpn ?: return@runCatching false
+            if (old.geoRoutingConfig == null) return@runCatching false
+            val profile = checkNotNull(mode.geoRoutingConfig) { "A Geo Routing profile is required" }
+            val (config, _, _) = MultihopMtu.balance(mode.config.resolved(), null)
+            check(old.config == config &&
+                active.tunnel?.strictSplitTunnel == tunnel.strictSplitTunnel &&
+                active.tunnel.isMetered == tunnel.isMetered &&
+                active.tunnel.ipStrategy == tunnel.ipStrategy &&
+                active.tunnel.name == tunnel.name &&
+                active.tunnel.scriptsEnabled == tunnel.scriptsEnabled &&
+                active.tunnelDnsConfig == tunnelDnsConfig && active.outerConfig == null) {
+                "VPN settings changed. Stop the tunnel before applying the new configuration."
+            }
+            val handle = checkNotNull(byTunnelId[tunnel.id]?.takeIf { it in nativeOwnedHandles }) {
+                "Geo Routing has no running VPN device. Stop and start the tunnel to apply this profile."
+            }
+            currentCoroutineContext().ensureActive()
+            // Commit the native profile and its DAT lease together, including on UI cancellation.
+            withContext(NonCancellable) {
+                runtimeManager.applyGeoRoutingProfile(handle, profile, mode.geoRoutingLease)
+                updateActiveTunnel(tunnel.id) { it.copy(mode = mode.withConfig(config)) }
+                old.geoRoutingLease?.close()
+                true
+            }
+        }
+    }
+
     override suspend fun updateTunnel(tunnel: Tunnel): Result<Unit> = tunnelMutex.withLock {
         runCatching {
             if (_status.value.activeTunnels[tunnel.id] == null) return@runCatching
@@ -629,8 +700,7 @@ class TunnelBackend(
             } catch (t: Throwable) {
                 log.e(t) { "Tunnel bootstrap failed for ${tunnel.id}" }
                 withContext(NonCancellable) {
-                    tearDownIfRegistered(tunnel.id, mode)
-                    cleanup(tunnel.id)
+                    handleStartupFailure(tunnel.id, t)
                 }
             } finally {
                 pendingResolutionJobs.remove(tunnel.id, coroutineContext.job)
@@ -652,10 +722,16 @@ class TunnelBackend(
      * Stop native if it owns tunnel handle, otherwise release the reservation. Always clears maps.
      */
     private suspend fun stopAndReleaseHandle(handle: Int, mode: BackendMode?, tunnelId: Int) {
+        val routed = mode is BackendMode.Vpn && mode.usesRoutedIngress
+        if (routed && handle in nativeOwnedHandles) {
+            // Keep the handle and DAT lease for retry until HEV has joined.
+            engine.stop(handle, checkNotNull(mode))
+        }
         byHandle.remove(handle)
         byTunnelId.remove(tunnelId, handle)
         val nativeOwned = nativeOwnedHandles.remove(handle)
         when {
+            nativeOwned && routed -> Unit
             nativeOwned && mode != null -> {
                 runCatching { engine.stop(handle, mode) }
                     .onFailure {
@@ -702,12 +778,53 @@ class TunnelBackend(
                     outerConfig?.peers.orEmpty().flatMap { peer ->
                         peer.allowedIPs?.split(",").orEmpty().map { it.trim() }
                     }
-                vpn.createTunInterface(tunnel, mode.config, fakeDns, entryRoutes)
+                if (mode.usesRoutedIngress) vpn.requireRoutedVpn()
+                vpn.createTunInterface(tunnel, mode.config, fakeDns, entryRoutes, geoRouting = mode.geoRoutingConfig != null)
             }
         }
     }
 
-    private suspend fun cleanup(tunnelId: Int) {
+    private suspend fun handleStartupFailure(tunnelId: Int, failure: Throwable) {
+        val mode = _status.value.activeTunnels[tunnelId]?.mode
+        if (failure !is CancellationException && mode is BackendMode.Vpn &&
+            mode.geoRoutingConfig != null &&
+            runCatching { runtimeManager.getOrCreateVpnRuntime().isCapturingGeoFailure() }.getOrDefault(false)
+        ) {
+            tearDownIfRegistered(tunnelId, mode)
+            mode.geoRoutingLease?.close()
+            updateTunnelTransportState(tunnelId, Tunnel.State.Up.HandshakeFailure)
+            log.w { "Geo Routing startup failed with the TUN still capturing; stop to clear it" }
+            return
+        }
+        cleanup(tunnelId)
+    }
+
+    internal suspend fun releaseDestroyedGeoRuntime(handle: Int, lease: GeoRoutingLease?) = tunnelMutex.withLock {
+        val tunnelId = byHandle[handle] ?: return@withLock
+        val mode = _status.value.activeTunnels[tunnelId]?.mode as? BackendMode.Vpn ?: return@withLock
+        if (byTunnelId[tunnelId] != handle || mode.geoRoutingConfig == null || mode.geoRoutingLease !== lease) {
+            return@withLock
+        }
+        pendingResolutionJobs.remove(tunnelId)?.let {
+            it.cancel()
+            it.join()
+        }
+        if (byTunnelId[tunnelId] != handle) return@withLock
+        // The retiring service already joined its HEV worker and closed its TUN. A successor
+        // service can now own Android's VPN slot, so release only the matching backend runtime.
+        withContext(NonCancellable + Dispatchers.IO) {
+            if (handle in nativeOwnedHandles) {
+                ProxyBackend.turnProxyTunnelOff(handle)
+                nativeOwnedHandles.remove(handle)
+                byHandle.remove(handle)
+                byTunnelId.remove(tunnelId, handle)
+            }
+            cleanup(tunnelId, destroyServices = false)
+            applicationProvider.refreshStatusUi()
+        }
+    }
+
+    private suspend fun cleanup(tunnelId: Int, destroyServices: Boolean = true) {
         // Cancel only as cleanup may run from that job. Do not join: recovery bounce is
         // NonCancellable and waits on tunnelMutex, which we hold here.
         pendingResolutionJobs.remove(tunnelId)?.cancel()
@@ -725,14 +842,15 @@ class TunnelBackend(
         }
 
         removeActiveTunnel(tunnelId)
+        (mode as? BackendMode.Vpn)?.geoRoutingLease?.close()
 
         // VPN mode owns the TUN / VpnService session. Kill switch is independent
         // and must not be started or stopped here (including KillSwitchPrimary).
-        if (mode is BackendMode.Vpn) {
+        if (destroyServices && mode is BackendMode.Vpn) {
             applyStrictSplit(enabled = false, included = emptyList(), excluded = emptyList())
             runtimeManager.destroyVpnRuntime(listOf(tunnelId))
         }
-        if (proxyTypeCount == 1) {
+        if (destroyServices && proxyTypeCount == 1) {
             runtimeManager.destroyTunnelRuntime()
         }
     }
@@ -791,7 +909,7 @@ class TunnelBackend(
                 }
             }
         } finally {
-            cleanup(tunnelId)
+            withContext(NonCancellable) { cleanup(tunnelId) }
             if (handle != null && mode != null && scriptsEnabled) {
                 mode.config.`interface`.postDown?.let { runScripts(it, tunnelId) }
             }
@@ -802,21 +920,26 @@ class TunnelBackend(
         runtimeManager.setAllowedLocalNetworks(networks)
     }
 
-    override suspend fun setKillSwitch(config: KillSwitchConfig) = runCatching {
-        runtimeManager.setKillSwitch(config)
-        _status.update { current ->
-            current.copy(
-                killSwitch = current.killSwitch.copy(enabled = true, config = config),
-                activeTunnels =
-                    current.activeTunnels.mapValues { (_, tunnel) ->
-                        val mode = tunnel.mode
-                        if (mode is BackendMode.Proxy.KillSwitchPrimary) {
-                            tunnel.copy(mode = mode.copy(killSwitchConfig = config))
-                        } else {
-                            tunnel
-                        }
-                    },
-            )
+    override suspend fun setKillSwitch(config: KillSwitchConfig) = tunnelMutex.withLock {
+        runCatching {
+            check(_status.value.activeTunnels.values.none {
+                (it.mode as? BackendMode.Vpn)?.geoRoutingConfig != null
+            }) { "Stop Geo Routing before enabling app Lockdown" }
+            runtimeManager.setKillSwitch(config)
+            _status.update { current ->
+                current.copy(
+                    killSwitch = current.killSwitch.copy(enabled = true, config = config),
+                    activeTunnels =
+                        current.activeTunnels.mapValues { (_, tunnel) ->
+                            val mode = tunnel.mode
+                            if (mode is BackendMode.Proxy.KillSwitchPrimary) {
+                                tunnel.copy(mode = mode.copy(killSwitchConfig = config))
+                            } else {
+                                tunnel
+                            }
+                        },
+                )
+            }
         }
     }
 
@@ -970,6 +1093,10 @@ class TunnelBackend(
                             },
                     )
                 monitor.start(this)
+                if (mode is BackendMode.Vpn && mode.geoRoutingConfig != null) {
+                    // This session has an immutable topology and peer snapshot.
+                    awaitCancellation()
+                }
 
                 val recovery =
                     TunnelRecovery(

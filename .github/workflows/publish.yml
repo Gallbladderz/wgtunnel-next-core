@@ -16,6 +16,7 @@ env:
 
 jobs:
   build-macos-natives:
+    if: github.repository == 'wgtunnel/core'
     runs-on: macos-latest
     timeout-minutes: 60
     steps:
@@ -52,6 +53,7 @@ jobs:
             backend/src/jvmMain/resources/natives/darwin-aarch64/**
 
   publish:
+    if: github.repository == 'wgtunnel/core'
     needs: build-macos-natives
     runs-on: ubuntu-24.04
     timeout-minutes: 90

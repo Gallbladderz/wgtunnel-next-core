@@ -6,20 +6,26 @@ package proxy
 import "C"
 import (
 	"context"
+	"encoding/json"
 	"net"
+	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/amnezia-vpn/amneziawg-go/v3/device"
 	"github.com/amnezia-vpn/amneziawg-go/v3/tun/netstack"
 	wireproxyawg "github.com/artem-russkikh/wireproxy-awg"
 	"github.com/wgtunnel/backend/constants"
+	"github.com/wgtunnel/backend/georuntime"
 	handlepkg "github.com/wgtunnel/backend/handle"
 	"github.com/wgtunnel/backend/hop"
 	"github.com/wgtunnel/backend/ipc"
 	"github.com/wgtunnel/backend/log"
 	"github.com/wgtunnel/backend/roaming"
+	"github.com/wgtunnel/backend/routing"
 	"github.com/wgtunnel/backend/statusnotify"
 	"github.com/wgtunnel/backend/tunwrap"
+	tundns "github.com/wgtunnel/backend/tunwrap/dns"
 	"github.com/wgtunnel/backend/util"
 )
 
@@ -29,7 +35,20 @@ var (
 	cancelFuncs          map[int32]context.CancelFunc
 	virtualTunnelHandles map[int32]*wireproxyawg.VirtualTun
 	tunnelMu             sync.RWMutex
+	geoSessions          = make(map[int32]*geoTunnel)
 )
+
+type geoTunnel struct {
+	// Service calls are serialized with HEV start/stop. The mutex also makes
+	// native device teardown wait for preparation and cancel publication.
+	mu        sync.Mutex
+	closed    bool
+	session   atomic.Pointer[georuntime.Session]
+	transport atomic.Int32
+	config    georuntime.Config
+	dns       *tundns.TunnelDNSConfig
+	dial      routing.DialFunc
+}
 
 func init() {
 	virtualTunnelHandles = make(map[int32]*wireproxyawg.VirtualTun)
@@ -41,10 +60,46 @@ func init() {
 // On success ownership transfers to the tunnel map and turnProxyTunnelOff releases it.
 //
 //export startProxy
-func startProxy(handle int32, ifName string, config string, uapiPath string, bypass int32, dnsConfig string, outerConfig string) int32 {
+func startProxy(handle int32, ifName string, config string, uapiPath string, bypass int32, dnsConfig string, outerConfig string, rules string, password string, geoConfig string) int32 {
 	if handle < 0 || !handlepkg.IsReserved(handle) {
 		log.Error(tag, "startProxy: invalid/unreserved handle %d", handle)
 		return -1
+	}
+
+	geo := geoConfig != ""
+	var routed *geoTunnel
+	if geo {
+		if !routedPlatform || bypass != 1 || outerConfig != "" || rules != "" || password != "" {
+			return -1
+		}
+		cfg, err := georuntime.DecodeConfig([]byte(geoConfig))
+		if err != nil {
+			log.Error(tag, "Geo Routing configuration rejected: %v", err)
+			return -1
+		}
+		dns, err := tundns.ParseTunnelDNSConfig(strings.Clone(dnsConfig))
+		if err != nil {
+			log.Error(tag, "Geo Routing DNS configuration rejected: %v", err)
+			return -1
+		}
+		routed = &geoTunnel{config: cfg, dns: dns}
+		routed.transport.Store(-1)
+		config = strings.Clone(config)
+		ifName = strings.Clone(ifName)
+	}
+
+	var router routing.CIDRRouter
+	if password != "" && !geo {
+		if bypass != 1 || outerConfig != "" || !routedPlatform {
+			return -1
+		}
+		var err error
+		// The JNI bridge releases its UTF strings when startProxy returns.
+		router, err = routing.ParseRules(strings.Clone(rules))
+		if err != nil {
+			log.Error(tag, "Invalid routing configuration: %v", err)
+			return -1
+		}
 	}
 
 	conf, err := wireproxyawg.ParseConfigString(config)
@@ -53,6 +108,9 @@ func startProxy(handle int32, ifName string, config string, uapiPath string, byp
 		return -1
 	}
 
+	if geo && len(conf.Routines) != 0 {
+		return -1
+	}
 	outer, innerBind, err := hop.StartOuterIfSet(outerConfig, bypass == 1)
 	if err != nil {
 		log.Error(tag, "outer hop: %v", err)
@@ -85,7 +143,11 @@ func startProxy(handle int32, ifName string, config string, uapiPath string, byp
 		return -1
 	}
 
-	deviceTUN, err := tunwrap.MaybeWrapTUNDial(tun, dnsConfig, tnet.DialContext)
+	wrapperDNS := dnsConfig
+	if geo {
+		wrapperDNS = ""
+	}
+	deviceTUN, err := tunwrap.MaybeWrapTUNDial(tun, wrapperDNS, tnet.DialContext)
 	if err != nil {
 		log.Error(tag, "DNS wrap: %v", err)
 		_ = tun.Close()
@@ -100,7 +162,13 @@ func startProxy(handle int32, ifName string, config string, uapiPath string, byp
 	}
 
 	statusCB := func(code device.StatusCode) {
-		// Serialized per tunnel, and skipped when Kotlin already applied this status.
+		if routed != nil {
+			routed.transport.Store(int32(code))
+			session := routed.session.Load()
+			if session == nil || session.State() != georuntime.Ready {
+				return
+			}
+		}
 		statusnotify.Report(handle, int32(code))
 	}
 
@@ -120,7 +188,9 @@ func startProxy(handle int32, ifName string, config string, uapiPath string, byp
 	}
 
 	var uapi net.Listener
-	uapi, err = ipc.SetupIPC(tunName, uapiPath)
+	if !geo {
+		uapi, err = ipc.SetupIPC(tunName, uapiPath)
+	}
 	if err != nil {
 		log.Error(tag, "SetupIPC: %v", err)
 	} else if uapi != nil {
@@ -144,6 +214,27 @@ func startProxy(handle int32, ifName string, config string, uapiPath string, byp
 		tunDevice.Close()
 		return -1
 	}
+	var bridge *routing.Bridge
+	if routed != nil {
+		routed.dial = tnet.DialContext
+	}
+
+	if password != "" {
+		bridge, err = routing.StartBridge(routing.Dispatcher{
+			Router:            router,
+			VPN:               tnet.DialContext,
+			Direct:            routedDirectDial,
+			PreserveTunnelDNS: dnsConfig != "",
+		}, strings.Clone(password))
+		if err != nil {
+			if uapi != nil {
+				_ = uapi.Close()
+			}
+			tunDevice.Close()
+			return -1
+		}
+	}
+
 	util.KickHandshakes(tunDevice, conf.Device.Peers, tag)
 	// Without a hop this device owns OS sockets, with one it sends through the outer netstack
 	role := util.RoleDirect
@@ -166,7 +257,21 @@ func startProxy(handle int32, ifName string, config string, uapiPath string, byp
 
 	tunnelMu.Lock()
 	virtualTunnelHandles[handle] = virtualTun
-	cancelFuncs[handle] = tunnelCancel
+	if routed != nil {
+		geoSessions[handle] = routed
+	}
+	cancelFuncs[handle] = func() {
+		tunnelCancel()
+		if bridge != nil {
+			bridge.Close()
+		}
+		if routed != nil {
+			routed.mu.Lock()
+			routed.closed = true
+			routed.closeSession()
+			routed.mu.Unlock()
+		}
+	}
 	tunnelMu.Unlock()
 
 	for _, spawner := range conf.Routines {
@@ -180,14 +285,140 @@ func startProxy(handle int32, ifName string, config string, uapiPath string, byp
 	log.Debug(tag, "Started proxy tunnel for handle %d", handle)
 	hop.Attach(handle, outer)
 	outerAttached = true
+	if bridge != nil {
+		return int32(bridge.Port())
+	}
 	return 0
+}
+
+func geoTunnelFor(handle int32) *geoTunnel {
+	tunnelMu.RLock()
+	defer tunnelMu.RUnlock()
+	return geoSessions[handle]
+}
+
+//export replaceGeoRoutingProfile
+func replaceGeoRoutingProfile(handle int32, profile string) int32 {
+	current := geoTunnelFor(handle)
+	if current == nil {
+		return 0
+	}
+	cfg, err := georuntime.DecodeConfig([]byte(profile))
+	if err != nil {
+		log.Error(tag, "Geo Routing profile rejected: %v", err)
+		return 0
+	}
+	current.mu.Lock()
+	defer current.mu.Unlock()
+	if current.closed {
+		return 0
+	}
+	if current.closeSession() {
+		statusnotify.Report(handle, 1)
+	}
+	current.config = cfg
+	return 1
+}
+
+//export prepareGeoRouting
+func prepareGeoRouting(handle int32, environment string, password string) int32 {
+	current := geoTunnelFor(handle)
+	if current == nil || password == "" {
+		return -1
+	}
+	current.mu.Lock()
+	defer current.mu.Unlock()
+	if current.closed || current.session.Load() != nil {
+		return -1
+	}
+	env, err := georuntime.DecodeEnvironment(current.config, []byte(environment))
+	if err != nil {
+		log.Error(tag, "Geo Routing environment rejected: %v", err)
+		return -1
+	}
+	session, err := georuntime.Start(context.Background(), current.config, env, current.dns,
+		geoPaths(current.dial, env.NetworkHandle), strings.Clone(password))
+	if err != nil {
+		log.Error(tag, "Geo Routing startup failed: %v", err)
+		return -1
+	}
+	current.config.InitializeLedger = false
+	current.session.Store(session)
+	if session.RecoveredFakeIP() {
+		log.Debug(tag, "Geo Routing recovered interrupted FakeIP state")
+	}
+	log.Debug(tag, "Geo Routing capturing: timings=%+v pool=%+v", session.Timings(), session.Stats())
+	return int32(session.Port())
+}
+
+//export activateGeoRouting
+func activateGeoRouting(handle int32) int32 {
+	current := geoTunnelFor(handle)
+	if current == nil {
+		return 0
+	}
+	current.mu.Lock()
+	defer current.mu.Unlock()
+	if session := current.session.Load(); session != nil && session.Activate() {
+		if code := current.transport.Load(); code >= 0 {
+			statusnotify.Report(handle, code)
+		}
+		return 1
+	}
+	return 0
+}
+
+//export suspendGeoRouting
+func suspendGeoRouting(handle int32) {
+	current := geoTunnelFor(handle)
+	if current == nil {
+		return
+	}
+	current.mu.Lock()
+	defer current.mu.Unlock()
+	if !current.closed && current.closeSession() {
+		statusnotify.Report(handle, 1)
+	}
+}
+
+func (g *geoTunnel) closeSession() bool {
+	session := g.session.Swap(nil)
+	if session == nil {
+		return false
+	}
+	session.Close()
+	log.Debug(tag, "Geo Routing blocked: %+v", session.Stats())
+	return true
+}
+
+//export geoFakeIPStats
+func geoFakeIPStats(handle int32) *C.char {
+	current := geoTunnelFor(handle)
+	if current == nil {
+		return nil
+	}
+	session := current.session.Load()
+	if session == nil || session.State() != georuntime.Ready {
+		return nil
+	}
+	// This fixed-size payload contains only counters and status flags.
+	data, err := json.Marshal(session.Stats())
+	if err != nil {
+		return nil
+	}
+	return C.CString(string(data))
 }
 
 //export updateProxyTunnelPeers
 func updateProxyTunnelPeers(tunnelHandle int32, settings string) int32 {
 	tunnelMu.RLock()
 	virtualTun, ok := virtualTunnelHandles[tunnelHandle]
+	geo := geoSessions[tunnelHandle] != nil
 	tunnelMu.RUnlock()
+	if geo {
+		log.Error(tag, "Geo Routing peer replacement requires a restart")
+		return -1
+	}
 	if !ok {
 		log.Error(tag, "Tunnel is not up")
 		return -1
@@ -255,6 +486,7 @@ func turnProxyTunnelOff(virtualTunnelHandle int32) {
 	cancel := cancelFuncs[virtualTunnelHandle]
 
 	delete(virtualTunnelHandles, virtualTunnelHandle)
+	delete(geoSessions, virtualTunnelHandle)
 	delete(cancelFuncs, virtualTunnelHandle)
 
 	tunnelMu.Unlock()

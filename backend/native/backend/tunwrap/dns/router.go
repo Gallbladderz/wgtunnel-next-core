@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/miekg/dns"
+	"github.com/wgtunnel/backend/dns/transport"
 	"github.com/wgtunnel/backend/log"
 )
 
@@ -58,48 +59,47 @@ func (r *SimpleRouter) Exchange(ctx context.Context, msg *dns.Msg) (*ExchangeRes
 	if len(msg.Question) == 0 {
 		return nil, fmt.Errorf("dns: empty question")
 	}
-
 	q := msg.Question[0]
-	name := normalizeDNSName(q.Name)
-	logName := log.RedactName(name)
-
-	for _, rule := range r.rules {
-		if !matchRule(rule, name, q.Qtype) {
-			continue
-		}
-		if rule.Transport == localTransportName && r.killSwitchActive() {
-			log.Debug(routerTag, "route name=%s to transport=%s (suffix rule): blocked by kill switch", logName, rule.Transport)
-			return nil, ErrLocalBlockedByKillSwitch
-		}
-		t, ok := r.engine.GetTransport(rule.Transport)
-		if !ok {
-			return nil, fmt.Errorf("dns: transport %q not found", rule.Transport)
-		}
-		log.Debug(routerTag, "route name=%s to transport=%s (suffix rule)", logName, rule.Transport)
-		resp, err := t.Exchange(ctx, msg)
-		if err != nil {
-			log.Error(routerTag, "exchange name=%s transport=%s (suffix rule): %v", logName, rule.Transport, err)
-			return nil, err
-		}
-		return &ExchangeResult{Msg: resp, DisableCache: rule.DisableCache}, nil
-	}
-
-	if r.final == localTransportName && r.killSwitchActive() {
-		log.Debug(routerTag, "route name=%s to transport=%s (default): blocked by kill switch", logName, r.final)
-		return nil, ErrLocalBlockedByKillSwitch
-	}
-	t, ok := r.engine.GetTransport(r.final)
-	if !ok {
-		return nil, fmt.Errorf("dns: final transport %q not found", r.final)
-	}
-	log.Debug(routerTag, "route name=%s to transport=%s (default)", logName, r.final)
-	resp, err := t.Exchange(ctx, msg)
+	selected, err := r.selectTransport(q)
 	if err != nil {
-		log.Error(routerTag, "exchange name=%s transport=%s (default): %v", logName, r.final, err)
 		return nil, err
 	}
+	logName := log.RedactName(normalizeDNSName(q.Name))
+	log.Debug(routerTag, "route name=%s to transport=%s", logName, selected.Tag)
+	resp, err := selected.Transport.Exchange(ctx, msg)
+	if err != nil {
+		log.Error(routerTag, "exchange name=%s transport=%s: %v", logName, selected.Tag, err)
+		return nil, err
+	}
+	return &ExchangeResult{Msg: resp, DisableCache: selected.DisableCache}, nil
+}
 
-	return &ExchangeResult{Msg: resp, DisableCache: false}, nil
+// Selection identifies the transport and cache policy for one question.
+type Selection struct {
+	Tag          string
+	Transport    transport.Transport
+	Underlay     bool
+	DisableCache bool
+}
+
+func (r *SimpleRouter) selectTransport(q dns.Question) (Selection, error) {
+	name := normalizeDNSName(q.Name)
+	tag, disableCache := r.final, false
+	for _, rule := range r.rules {
+		if matchRule(rule, name, q.Qtype) {
+			tag, disableCache = rule.Transport, rule.DisableCache
+			break
+		}
+	}
+	underlay := tag == localTransportName
+	if underlay && r.killSwitchActive() {
+		return Selection{}, ErrLocalBlockedByKillSwitch
+	}
+	t, ok := r.engine.GetTransport(tag)
+	if !ok {
+		return Selection{}, fmt.Errorf("dns: transport %q not found", tag)
+	}
+	return Selection{Tag: tag, Transport: t, Underlay: underlay, DisableCache: disableCache}, nil
 }
 
 func (r *SimpleRouter) Close() error { return nil }

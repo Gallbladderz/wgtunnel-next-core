@@ -1,0 +1,97 @@
+package dns
+
+import (
+	"context"
+	"fmt"
+	"net"
+	"strings"
+
+	"github.com/wgtunnel/backend/dns/transport"
+	"github.com/wgtunnel/backend/dns/transport/doh"
+	"github.com/wgtunnel/backend/dns/transport/dot"
+	"github.com/wgtunnel/backend/dns/transport/plain"
+	"github.com/wgtunnel/backend/log"
+)
+
+// Setup builds the hijack DNS engine.
+// local may be nil unless cfg needs local (defaultTransport=="local" or LocalSuffixes).
+// dial, when set, is used for doh/dot/plain upstreams (lockdown/proxy netstack).
+// pathMTU sizes FakeDNS plain EDNS0; 0 uses plain.DefaultEDNSSize.
+func Setup(cfg *TunnelDNSConfig, local transport.Transport, dial func(context.Context, string, string) (net.Conn, error), pathMTU int, killSwitchActive func() bool) (*Engine, error) {
+	if cfg == nil {
+		return nil, nil
+	}
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
+
+	splitTunnel := isSplitTunnelMode(cfg)
+	needLocal := cfg.DefaultTransport == "local" || len(cfg.LocalSuffixes) > 0 || splitTunnel
+	if needLocal && local == nil {
+		return nil, fmt.Errorf("dns: local transport required")
+	}
+
+	eng := NewEngine()
+	if local != nil {
+		eng.RegisterTransport("local", local)
+	}
+
+	// Tunnel/encrypted transport tag, may equal "local" for all local mode.
+	tunnelTransport := cfg.DefaultTransport
+	switch cfg.DefaultTransport {
+	case "doh":
+		t := doh.New(cfg.Upstream, cfg.ServerName)
+		t.DialContext = dial
+		eng.RegisterTransport("doh", t)
+	case "dot":
+		t := dot.New(cfg.Upstream, cfg.ServerName)
+		t.DialContext = dial
+		eng.RegisterTransport("dot", t)
+	case "plain":
+		t := plain.New(cfg.Upstream, "udp")
+		t.UDPSize = plain.EDNSSizeForMTU(pathMTU)
+		t.DialContext = dial
+		eng.RegisterTransport("plain", t)
+	case "local":
+		// only "local"
+	}
+
+	// final transport and optional suffix rules.
+	finalTransport := cfg.DefaultTransport
+	suffixTransport := "local"
+	if splitTunnel {
+		// Inverse split handled later
+		if tunnelTransport == "local" {
+			return nil, fmt.Errorf("dns: splitMode=tunnel requires a non-local defaultTransport")
+		}
+		finalTransport = "local"
+		suffixTransport = tunnelTransport
+	}
+
+	router := NewSimpleRouter(eng, finalTransport, killSwitchActive)
+	if len(cfg.LocalSuffixes) > 0 {
+		router.AddRule(Rule{
+			Domains:      append([]string(nil), cfg.LocalSuffixes...),
+			Transport:    suffixTransport,
+			DisableCache: true,
+		})
+		log.Debug(
+			"DnsSetup",
+			"split suffix count=%d suffixTransport=%s defaultTransport=%s splitMode=%q foreign=%q",
+			len(cfg.LocalSuffixes),
+			suffixTransport,
+			finalTransport,
+			cfg.SplitMode,
+			cfg.ForeignDNSPolicy,
+		)
+	}
+	eng.SetRouter(router)
+	return eng, nil
+}
+
+func isSplitTunnelMode(cfg *TunnelDNSConfig) bool {
+	if cfg == nil || len(cfg.LocalSuffixes) == 0 {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(cfg.SplitMode), "tunnel")
+}

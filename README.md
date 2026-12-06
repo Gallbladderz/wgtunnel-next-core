@@ -1,95 +1,23 @@
-<div align="center">
+# WG Tunnel Next Core
 
-<img src="assets/logo.svg" alt="WG Tunnel logo" width="96" height="96" />
+This fork of WG Tunnel Core provides tunnel orchestration, WireGuard and AmneziaWG configuration parsing, DNS and native JNI for WG Tunnel Next on Android. The upstream codebase also provides a JVM backend.
 
-# WG Tunnel Core
-
-**The shared backend behind [WG Tunnel](https://github.com/wgtunnel/android) for Android and [WG Tunnel Desktop](https://github.com/wgtunnel/desktop).**
-
-WireGuard and AmneziaWG config parsing, tunnel orchestration and recovery, DNS bootstrap and native JNI, published as Kotlin Multiplatform libraries.
-
-[![Maven Central](https://img.shields.io/badge/dynamic/xml?url=https%3A%2F%2Frepo1.maven.org%2Fmaven2%2Fcom%2Fwgtunnel%2Fbackend%2Fmaven-metadata.xml&query=%2F%2Frelease&label=Maven%20Central&style=for-the-badge&labelColor=555&color=79C0FF&logo=apachemaven&logoColor=white)](https://central.sonatype.com/search?q=g:com.wgtunnel)
-[![License](https://img.shields.io/github/license/wgtunnel/core?style=for-the-badge&labelColor=555&color=F2C94C)](LICENSE)
-
-[Website](https://wgtunnel.com) · [Docs](https://wgtunnel.com/docs/getting-started/) · [Telegram](https://t.me/wgtunnel) · [Matrix](https://matrix.to/#/#wg-tunnel-space:matrix.org) · [Sponsor](https://github.com/sponsors/zaneschepke)
-
-<!-- TOP-SPONSORS-START -->
-**Sponsored by**
-
-<a href="https://getblancvpn.com"><img src="https://raw.githubusercontent.com/wgtunnel/sponsors/master/output/top/blancvpn.svg" alt="BlancVPN" height="64" /></a>
-<!-- TOP-SPONSORS-END -->
-
-</div>
-
-## Modules
-
-| Artifact | Description |
+| Module | Purpose |
 | --- | --- |
-| `com.wgtunnel:parser` | WireGuard / AmneziaWG conf parser (JVM) |
-| `com.wgtunnel:backend` | Kotlin Multiplatform tunnel backend (pulls the Android or JVM variant) |
-| `com.wgtunnel:backend-android` | Android variant of the backend |
-| `com.wgtunnel:backend-jvm` | JVM / desktop variant of the backend |
-| `com.wgtunnel:backend-android-jni` | AmneziaWG userspace + JNI |
-| `com.wgtunnel:hevtunnel` | hev-socks5-tunnel JNI for lockdown / kill switch |
+| backend | Tunnel orchestration and routing policy |
+| backend-android-jni | Go userspace engine and JNI, plus separately packaged AmneziaWG tools |
+| hevtunnel | HEV SOCKS tunnel JNI for Geo Routing and lockdown |
+| parser | WireGuard and AmneziaWG configuration parser |
 
-## Requirements
+For the Android build, use JDK 21, the Android SDK, NDK 28.2.13676358, and a Linux environment with Git, Make, CMake, curl and flock. Gradle downloads the Go toolchain and applies the platform clock patches.
 
-Install these before a source build.
+~~~sh
+git submodule update --init --recursive
+./gradlew :parser:build :backend:bundleAndroidMainAar :backend-android-jni:assembleRelease :hevtunnel:assembleRelease
+~~~
 
-- JDK 21
-- Git
-- `make`
-- Android SDK
-- Android NDK
-- C toolchain (Xcode Command Line Tools on macOS, GCC/Clang on Linux, MSVC or MinGW on Windows)
-- On Linux and macOS, `flock`
+Build the Android app with a matching core checkout using Gradle's composite build. The Gradle coordinates stay compatible with local substitution.
 
-Go toolchain is downloaded and patched.
+## License and credits
 
-## Build
-
-From the repo root:
-
-```bash
-./gradlew build
-```
-
-Format Kotlin:
-
-```bash
-./gradlew format
-```
-
-## Using the libraries
-
-```kotlin
-repositories {
-    mavenCentral()
-}
-
-dependencies {
-    implementation("com.wgtunnel:parser:<version>")
-    implementation("com.wgtunnel:backend:<version>")
-    // Android
-    implementation("com.wgtunnel:backend-android-jni:<version>")
-    implementation("com.wgtunnel:hevtunnel:<version>")
-}
-```
-
-Replace `<version>` with the latest Maven Central version.
-
-## Sponsors
-
-WG Tunnel would not be possible without the sponsors that keep it going. Thank you so much to everyone below, and to everyone who supports the project privately. ❤️
-
-If WG Tunnel is useful to you, please consider [sponsoring the project](https://github.com/sponsors/zaneschepke).
-
-<p align="center">
-  <a href="https://github.com/wgtunnel/sponsors">
-    <img src="https://raw.githubusercontent.com/wgtunnel/sponsors/master/output/sponsors.svg" alt="WG Tunnel sponsors" />
-  </a>
-</p>
-
-## License
-
-MIT. See [LICENSE](LICENSE) and [NOTICE](NOTICE) for third-party components (AmneziaWG, hev-socks5-tunnel, Tailscale-derived desktop firewall/router).
+The WG Tunnel Next core derivative is distributed under [GPL-3.0-only](LICENSE). WG Tunnel Core was written by Zane Schepke and contributors. See the [original MIT notice](LICENSES/WG-Tunnel-Core-MIT.txt), [third-party notices](NOTICE) and the licenses in the pinned native submodules. [Upstream WG Tunnel Core](https://github.com/wgtunnel/core).

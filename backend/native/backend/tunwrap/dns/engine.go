@@ -63,6 +63,17 @@ func (e *Engine) Exchange(ctx context.Context, msg *dns.Msg) (*ExchangeResult, e
 	return r.Exchange(ctx, msg)
 }
 
+// Select applies Split DNS and its underlay gate before a resolver cache lookup.
+func (e *Engine) Select(q dns.Question) (Selection, error) {
+	e.mu.RLock()
+	r, ok := e.router.(*SimpleRouter)
+	e.mu.RUnlock()
+	if !ok {
+		return Selection{}, fmt.Errorf("dns: transport selection unavailable")
+	}
+	return r.selectTransport(q)
+}
+
 func (e *Engine) Close() error {
 	e.mu.Lock()
 	transports := e.transports

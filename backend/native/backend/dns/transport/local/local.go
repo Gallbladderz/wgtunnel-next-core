@@ -82,12 +82,16 @@ func (t *Transport) Exchange(ctx context.Context, msg *dns.Msg) (*dns.Msg, error
 		return resp, nil
 	}
 
-	if !errors.Is(err, ErrNotSupported) {
-		log.Error(tag, "raw exchange handle=%d name=%s: %v", handle, log.RedactName(name), err)
+	if !errors.Is(err, ErrNotSupported) || transport.Options(ctx).RawOnly {
+		if transport.QueryLogging(ctx) {
+			log.Error(tag, "raw exchange handle=%d name=%s: %v", handle, log.RedactName(name), err)
+		}
 		return nil, fmt.Errorf("local: raw exchange: %w", err)
 	}
 
-	log.Debug(tag, "raw unsupported/empty, fallback lookup name=%s handle=%d", log.RedactName(name), handle)
+	if transport.QueryLogging(ctx) {
+		log.Debug(tag, "raw unsupported/empty, fallback lookup name=%s handle=%d", log.RedactName(name), handle)
+	}
 	return t.lookupFallback(ctx, resolver, handle, msg)
 }
 

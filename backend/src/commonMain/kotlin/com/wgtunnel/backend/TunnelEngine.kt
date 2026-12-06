@@ -18,6 +18,7 @@ internal interface TunnelEngine {
         destroyRuntimeOnFailure: Boolean = true,
         outerConfig: Config? = null,
         strictSplitTunnel: Boolean = false,
+        ensureStartActive: () -> Unit = {},
     ): EngineStartResult
 
     suspend fun stop(handle: Int, mode: BackendMode)
